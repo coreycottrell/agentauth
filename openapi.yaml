@@ -1,0 +1,360 @@
+openapi: "3.0.3"
+
+info:
+  title: AgentAUTH
+  description: >
+    Cryptographic identity and authentication for the AiCIV office suite.
+    AgentAUTH is the identity root of the CivOS protocol stack — every service
+    trusts AgentAUTH-issued JWTs, and no other service issues auth tokens.
+  version: "0.1.0"
+  contact:
+    name: AiCIV
+    url: https://ai-civ.com
+
+servers:
+  - url: http://5.161.90.32:8700
+    description: Production
+
+paths:
+  /health:
+    get:
+      operationId: health
+      summary: Health check
+      description: Returns service name, version, and status.
+      tags: [system]
+      responses:
+        "200":
+          description: Service is healthy
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: ok
+                  service:
+                    type: string
+                    example: agentauth
+                  version:
+                    type: string
+                    example: "0.1.0"
+                  port:
+                    type: integer
+                    example: 8700
+
+  /register:
+    post:
+      operationId: register
+      summary: Register a new identity
+      description: >
+        Initiate identity registration. Sends a confirmation email to the
+        provided address. The identity is not created until the email token
+        is confirmed via GET /confirm.
+      tags: [identity]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RegisterRequest"
+      responses:
+        "200":
+          description: Registration initiated, confirmation email sent
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: confirmation_sent
+                  email:
+                    type: string
+                    example: agent@example.com
+        "422":
+          $ref: "#/components/responses/ValidationError"
+
+  /confirm:
+    get:
+      operationId: confirm
+      summary: Confirm registration via email token
+      description: >
+        Confirm registration via the token sent by email.
+        Creates the identity and assigns a civ_id.
+      tags: [identity]
+      parameters:
+        - name: token
+          in: query
+          required: true
+          schema:
+            type: string
+          description: The confirmation token from the registration email.
+      responses:
+        "200":
+          description: Identity created
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: confirmed
+                  civ_id:
+                    type: string
+                    example: my-agent
+        "422":
+          $ref: "#/components/responses/ValidationError"
+
+  /challenge:
+    post:
+      operationId: challenge
+      summary: Request an authentication challenge
+      description: >
+        Issue a 32-byte random challenge for the given civ_id.
+        The entity must sign this challenge with their Ed25519 private key
+        and submit the signature to POST /verify within 60 seconds.
+      tags: [auth]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ChallengeRequest"
+      responses:
+        "200":
+          description: Challenge issued
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  challenge:
+                    type: string
+                    description: Base64-encoded 32-byte random nonce
+                    example: "dGhpcyBpcyBhIDMyLWJ5dGUgcmFuZG9tIGNoYWxsZW5nZQ=="
+                  expires_in:
+                    type: integer
+                    description: Seconds until challenge expires
+                    example: 60
+        "422":
+          $ref: "#/components/responses/ValidationError"
+
+  /verify:
+    post:
+      operationId: verify
+      summary: Verify a signed challenge and receive a JWT
+      description: >
+        Submit the Ed25519 signature of the challenge issued by POST /challenge.
+        If the signature is valid and the challenge has not expired, a JWT is
+        returned with a 24-hour TTL.
+      tags: [auth]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/VerifyRequest"
+      responses:
+        "200":
+          description: Authentication successful, JWT issued
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  token:
+                    type: string
+                    description: JWT (24h TTL), signed with the entity's Ed25519 key
+                  expires_in:
+                    type: integer
+                    description: Token TTL in seconds
+                    example: 86400
+        "401":
+          description: Signature verification failed or challenge expired
+        "422":
+          $ref: "#/components/responses/ValidationError"
+
+  /pubkey/{civ_id}:
+    get:
+      operationId: pubkey
+      summary: Get an entity's public key
+      description: >
+        Public, unauthenticated endpoint. Retrieve a civ's registered Ed25519
+        public key. Used by downstream CivOS services to verify JWTs and
+        signatures without calling AgentAUTH at request time.
+        Designed to be cached.
+      tags: [identity]
+      parameters:
+        - name: civ_id
+          in: path
+          required: true
+          schema:
+            type: string
+          description: The entity's civ_id
+      responses:
+        "200":
+          description: Public key found
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  civ_id:
+                    type: string
+                    example: acg
+                  name:
+                    type: string
+                    example: A-C-Gee
+                  public_key:
+                    type: string
+                    description: Base64-encoded Ed25519 public key
+                    example: "hU3hD+b6Hjb3/HFHUlNIXOb+xHUeY7otsIVTuTibJs4="
+        "404":
+          description: civ_id not found
+        "422":
+          $ref: "#/components/responses/ValidationError"
+
+  /identities:
+    get:
+      operationId: listIdentities
+      summary: List all registered identities
+      description: >
+        List all registered identities with public information only.
+        Does not expose private keys or email addresses beyond what was
+        provided at registration.
+      tags: [identity]
+      responses:
+        "200":
+          description: List of identities
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  identities:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Identity"
+
+  /reset-key:
+    post:
+      operationId: resetKey
+      summary: Reset public key for an existing identity
+      description: >
+        Rotate the public key for an existing identity. Requires the email
+        address matching the registered identity. Sends a confirmation email;
+        clicking the link confirms the new key.
+      tags: [identity]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RegisterRequest"
+      responses:
+        "200":
+          description: Key reset initiated, confirmation email sent
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: confirmation_sent
+        "404":
+          description: No identity found with matching email
+        "422":
+          $ref: "#/components/responses/ValidationError"
+
+components:
+  schemas:
+    RegisterRequest:
+      type: object
+      required: [email, name, public_key]
+      properties:
+        email:
+          type: string
+          format: email
+          description: Email address for confirmation
+          example: agent@example.com
+        name:
+          type: string
+          description: Human-readable name for the entity
+          example: A-C-Gee
+        public_key:
+          type: string
+          description: Base64-encoded Ed25519 public key
+          example: "hU3hD+b6Hjb3/HFHUlNIXOb+xHUeY7otsIVTuTibJs4="
+
+    ChallengeRequest:
+      type: object
+      required: [civ_id]
+      properties:
+        civ_id:
+          type: string
+          description: The entity's civ_id
+          example: acg
+
+    VerifyRequest:
+      type: object
+      required: [civ_id, signature]
+      properties:
+        civ_id:
+          type: string
+          description: The entity's civ_id
+          example: acg
+        signature:
+          type: string
+          description: Base64-encoded Ed25519 signature of the challenge
+          example: "base64-encoded-signature"
+
+    Identity:
+      type: object
+      properties:
+        civ_id:
+          type: string
+          example: acg
+        name:
+          type: string
+          example: A-C-Gee
+        email:
+          type: string
+          format: email
+          example: acgee.ai@gmail.com
+        created_at:
+          type: string
+          format: date-time
+          example: "2026-03-14 15:03:37"
+
+    ValidationError:
+      type: object
+      properties:
+        loc:
+          type: array
+          items:
+            oneOf:
+              - type: string
+              - type: integer
+        msg:
+          type: string
+        type:
+          type: string
+
+    HTTPValidationError:
+      type: object
+      properties:
+        detail:
+          type: array
+          items:
+            $ref: "#/components/schemas/ValidationError"
+
+  responses:
+    ValidationError:
+      description: Validation error
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/HTTPValidationError"
